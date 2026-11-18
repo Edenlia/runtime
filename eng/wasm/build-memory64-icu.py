@@ -49,6 +49,7 @@ JS_EH_PTHREAD_SYSROOT_TARGETS = ("libstubs", "libc-mt", "libdlmalloc-mt", "libcl
                                "libsockets-mt", "libwasmfs-mt")
 JS_EH_PTHREAD_SYSROOT_OBJECTS = ("crtbegin-mt", "crt1_proxy_main")
 RECIPE_VERSION = 9
+DARWIN_RECIPE_VERSION = 10
 WINDOWS_HOST_ICU_FIX = {
     "upstream_commit": "564c92d666354a8ed0f99cba0f239eba790bd148",
     "upstream_url": "https://github.com/unicode-org/icu/commit/564c92d666354a8ed0f99cba0f239eba790bd148",
@@ -68,6 +69,14 @@ WINDOWS_GUEST_ICU_FIX = {
     "emscripten_fragment_source_sha256": "24381125afa64a02776bfce2aa2624c9fdc295d8454b0c44b3979623785a88e8",
     "emscripten_fragment": "mh-linux",
     "derived_currency_encoding": "UTF-8 with BOM; original resource definitions unchanged",
+}
+DARWIN_GUEST_ICU_FIX = {
+    key: value for key, value in WINDOWS_GUEST_ICU_FIX.items()
+    if key != "derived_currency_encoding"
+}
+DARWIN_HOST_ICU_FIX = {
+    "configure_build_tuple": "explicit compiler tuple; arm64 uses GNU config's aarch64 alias",
+    "configure_source_paths": "relative to each build directory; preserve pinned ICU data and compiler options",
 }
 WINDOWS_CONFIG_SUB_REPLACEMENTS = (
     ("| wasm32 \\\n", "| wasm32 | wasm64 \\\n"),
@@ -183,7 +192,7 @@ def prepare_windows_host_source(source):
             "before_sha256": before, "after_sha256": sha256(path)}
 
 
-def prepare_windows_guest_source(source):
+def prepare_emscripten_guest_source(source, adaptation):
     adaptations = []
     # Backport only the accepted machine/OS recognition, rather than replacing
     # the entire build-aux script or mislabelling the guest as wasm32.
@@ -203,12 +212,18 @@ def prepare_windows_guest_source(source):
                 raise RuntimeError(f"The pinned ICU {name} no longer matches the Emscripten adaptation.")
             text = text.replace(old, new)
         path.write_bytes(text.encode("utf-8"))
-        adaptations.append({**WINDOWS_GUEST_ICU_FIX, "file": "icu/icu4c/source/" + name,
+        adaptations.append({**adaptation, "file": "icu/icu4c/source/" + name,
             "patch_sha256": hashlib.sha256(json.dumps(replacements, separators=(",", ":")).encode()).hexdigest(),
             "before_sha256": before, "after_sha256": sha256(path)})
     browser = source / "eng/icu.browser.mk"
     with browser.open("a", encoding="utf-8", newline="\n") as output:
         output.write("\nCONFIGURE_ARGS += --build=$(ICU_BUILD_TRIPLE) --host=$(ICU_GUEST_TRIPLE)\n")
+    return adaptations
+
+
+def prepare_windows_guest_source(source):
+    adaptations = prepare_emscripten_guest_source(source, WINDOWS_GUEST_ICU_FIX)
+    root = source / "icu/icu4c/source"
     # Native Windows genrb otherwise silently uses the active ANSI code page.
     # Mark only the owned derived copy; do not transcode or alter the filter.
     currency_filter = source / "icu-filters/curr-root.txt"
@@ -222,6 +237,40 @@ def prepare_windows_guest_source(source):
     adaptations.append({"file": "icu/icu4c/source/data/curr/root.txt", "operation": "prepend UTF-8 BOM to derived copy",
         "source_filter": "icu-filters/curr-root.txt", "source_filter_sha256": sha256(currency_filter),
         "before_sha256": before, "after_sha256": sha256(currency)})
+    return adaptations
+
+
+def darwin_build_triple(compiler_triple):
+    # The pinned config.sub predates Apple's arm64 spelling, and config.guess
+    # misidentifies Apple Silicon as 32-bit arm. Preserve the real compiler
+    # identity and use the accepted GNU name for the same native architecture.
+    architecture, separator, platform = compiler_triple.partition("-apple-")
+    if not separator or not platform.startswith("darwin") or architecture not in {"arm64", "aarch64", "x86_64"}:
+        raise RuntimeError(f"Unsupported macOS host compiler tuple: {compiler_triple}")
+    return ("aarch64" if architecture == "arm64" else architecture) + separator + platform
+
+
+def prepare_darwin_guest_source(source):
+    adaptations = prepare_emscripten_guest_source(source, DARWIN_GUEST_ICU_FIX)
+    recipe = source / "eng/icu.mk"
+    old = "\t$(LINKER_OVERRIDE)\n"
+    text = recipe.read_text()
+    if text.count(old) != 1:
+        raise RuntimeError("The pinned ICU native host configure no longer matches the macOS adaptation.")
+    host_configure = "\tcd $(HOST_OBJDIR) && $(TOP)/icu/icu4c/source/configure \\\n"
+    target_configure = "\t$(ENV_CONFIGURE_WRAPPER) $(TOP)/icu/icu4c/source/configure \\\n"
+    if text.count(host_configure) != 1 or text.count(target_configure) != 1:
+        raise RuntimeError("The pinned ICU configure source paths no longer match the macOS adaptation.")
+    before = sha256(recipe)
+    # ICU's host data tools use the configure source spelling in generated
+    # resource filenames. Keep that spelling relative in deep workspaces;
+    # the same configure script, data and compiler options remain selected.
+    text = text.replace(old, "\t$(LINKER_OVERRIDE) --build=$(ICU_BUILD_TRIPLE)\n")
+    text = text.replace(host_configure, "\tcd $(HOST_OBJDIR) && $(ICU_HOST_CONFIGURE_PATH) \\\n")
+    text = text.replace(target_configure, "\t$(ENV_CONFIGURE_WRAPPER) $(ICU_TARGET_CONFIGURE_PATH) \\\n")
+    recipe.write_text(text)
+    adaptations.append({**DARWIN_HOST_ICU_FIX, "file": "eng/icu.mk",
+                        "before_sha256": before, "after_sha256": sha256(recipe)})
     return adaptations
 
 
@@ -526,12 +575,16 @@ def build_locked(options):
     if os.name == "nt":
         host_cc = str(host.msys / "ucrt64/bin/gcc.exe") if host_cc == "/ucrt64/bin/gcc" else host_cc
         host_cxx = str(host.msys / "ucrt64/bin/g++.exe") if host_cxx == "/ucrt64/bin/g++" else host_cxx
-    build_triple = run([host_cc, "-dumpmachine"], env=host.environment).strip() if os.name == "nt" else None
-    guest_triple = run([*sdk.driver("emcc"), "-m64", "-dumpmachine"], env=sdk.environment).strip() if os.name == "nt" else None
-    if os.name == "nt" and guest_triple != "wasm64-unknown-emscripten":
+    explicit_tuples = os.name == "nt" or sys.platform == "darwin"
+    build_triple = run([host_cc, "-dumpmachine"], env=host.environment).strip() if explicit_tuples else None
+    compiler_triple = build_triple
+    if sys.platform == "darwin":
+        build_triple = darwin_build_triple(compiler_triple)
+    guest_triple = run([*sdk.driver("emcc"), "-m64", "-dumpmachine"], env=sdk.environment).strip() if explicit_tuples else None
+    if explicit_tuples and guest_triple != "wasm64-unknown-emscripten":
         raise RuntimeError(f"The selected compiler does not report the expected wasm64 guest tuple: {guest_triple}")
     identity = {"icu_commit": ICU_COMMIT, "icu_version": ICU_VERSION, "source_archive_sha256": ICU_ARCHIVE_SHA256,
-                "recipe_version": RECIPE_VERSION, "pointer_size": 8,
+                "recipe_version": DARWIN_RECIPE_VERSION if sys.platform == "darwin" else RECIPE_VERSION, "pointer_size": 8,
                 "native_pthreads": options.native_pthreads,
                 "emcc_version": run([*sdk.driver("emcc"), "--version"], env=sdk.environment),
                 "clang_sha256": sha256(sdk.tool("clang")),
@@ -547,6 +600,10 @@ def build_locked(options):
                     "removed_hunk_sha256": hashlib.sha256(WINDOWS_HOST_ICU_HUNK.encode()).hexdigest()} if os.name == "nt" else None,
                 "host_cc_version": run([host_cc, "--version"], env=host.environment),
                 "host_cxx_version": run([host_cxx, "--version"], env=host.environment)}
+    if sys.platform == "darwin":
+        identity["darwin_guest_icu_adaptations"] = DARWIN_GUEST_ICU_FIX
+        identity["darwin_host_icu_adaptations"] = DARWIN_HOST_ICU_FIX
+        identity["host_compiler_triple"] = compiler_triple
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     output = options.output.resolve()
     marker = output / "icu-memory64.json"
@@ -571,6 +628,12 @@ def build_locked(options):
     source = extract_source(archive, source_parent)
     prepare_recipe(source)
     source_adaptations = [prepare_windows_host_source(source), *prepare_windows_guest_source(source)] if os.name == "nt" else []
+    if sys.platform == "darwin":
+        source_adaptations = prepare_darwin_guest_source(source)
+        config_sub = source / "icu/icu4c/source/config.sub"
+        for triple in (build_triple, guest_triple):
+            if run(["/bin/sh", config_sub, triple], env=host.environment).strip() != triple:
+                raise RuntimeError(f"The pinned ICU configuration did not accept the selected tuple: {triple}")
     stage = work / "browser-wasm64/native"
     command = ["make", "-f", "icu.mk", "all", "TARGET_OS=browser", "TARGET_ARCHITECTURE=wasm64",
                "WASM_ENABLE_THREADS=" + str(options.native_pthreads).lower(), "ICU_TRACING=false",
@@ -586,6 +649,15 @@ def build_locked(options):
         # directly; use the real MSYS2 shell through the normal emconfigure driver.
         command += ["ENV_INIT_SCRIPT=", "ENV_CONFIGURE_WRAPPER=" + host.configure_wrapper(sdk, repo),
                     f"ICU_BUILD_TRIPLE={build_triple}", f"ICU_GUEST_TRIPLE={guest_triple}"]
+    elif sys.platform == "darwin":
+        # Keep the resolved SDK configuration and private cache in the child.
+        # SDK activation can unset EM_CONFIG/EM_CACHE. Use the already selected
+        # emconfigure driver and genuine host/guest tuples instead of allowing
+        # ICU to select Darwin's native library recipe for a Wasm guest.
+        command += ["ENV_INIT_SCRIPT=", "ENV_CONFIGURE_WRAPPER=" + shlex.join(sdk.driver("emconfigure")),
+                    f"ICU_BUILD_TRIPLE={build_triple}", f"ICU_GUEST_TRIPLE={guest_triple}",
+                    "ICU_HOST_CONFIGURE_PATH=" + os.path.relpath(source / "icu/icu4c/source/configure", work / "host"),
+                    "ICU_TARGET_CONFIGURE_PATH=" + os.path.relpath(source / "icu/icu4c/source/configure", work / "target/variant")]
     (work / "build-identity.json").write_text(json.dumps({**identity, "fingerprint": fingerprint,
         "source_adaptations": source_adaptations, "command": list(map(str, command)),
         "path_mappings": host.path_mappings, "host_em_cache": host.environment["EM_CACHE"]}, indent=2) + "\n")
@@ -688,8 +760,8 @@ def main():
         elif options.operation == "prepare-sysroot":
             prepare_sysroot(options)
         else:
-            if not (sys.platform.startswith("linux") or os.name == "nt"):
-                raise RuntimeError("The source-build recipe supports Linux and Windows/MSYS2 build hosts.")
+            if not (sys.platform.startswith("linux") or sys.platform == "darwin" or os.name == "nt"):
+                raise RuntimeError("The source-build recipe supports Linux, macOS and Windows/MSYS2 build hosts.")
             build(options)
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         print(f"Memory64 ICU dependency error: {error}", file=sys.stderr)
