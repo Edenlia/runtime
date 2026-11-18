@@ -105,7 +105,15 @@ if [[ "$host_arch" == "wasm" || "$host_arch" == "wasm64" ]]; then
                 exit 1
             fi
         fi
+        # Activation intentionally removes these Emscripten overrides. Preserve
+        # explicit runtime build routing, as the Windows entry point does, so
+        # CMake and its child drivers use the same selected config/private cache.
+        __runtime_em_cache="${EM_CACHE:-}"
+        __runtime_em_config="${EM_CONFIG:-}"
         export EMSDK_QUIET=1 && source "$EMSDK_PATH"/emsdk_env.sh
+        if [[ -n "$__runtime_em_cache" ]]; then export EM_CACHE="$__runtime_em_cache"; fi
+        if [[ -n "$__runtime_em_config" ]]; then export EM_CONFIG="$__runtime_em_config"; fi
+        unset __runtime_em_cache __runtime_em_config
         cmake_command="emcmake $cmake_command"
         if [[ "$host_arch" == "wasm64" ]]; then
             # The Emscripten toolchain derives pointer size from CMAKE_C_FLAGS.
