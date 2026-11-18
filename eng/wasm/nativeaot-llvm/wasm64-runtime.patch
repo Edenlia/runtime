@@ -52,26 +52,64 @@ index 964c93929..408460eb5 100644
              add_compile_options(-mbulk-memory)
              add_compile_options(-msimd128)
          endif()
-diff --git a/src/coreclr/gc/gc.cpp b/src/coreclr/gc/gc.cpp
-index 9da125a1c..578a829ee 100644
---- a/src/coreclr/gc/gc.cpp
-+++ b/src/coreclr/gc/gc.cpp
-@@ -13225,6 +13225,7 @@ void gc_heap::age_free_regions (const char* msg)
-     // kinds during the ephemeral GC and skip the call to age_free_regions during the BGC itself.
-     bool age_all_region_kinds = (settings.condemned_generation == max_generation);
+diff --git a/src/coreclr/gc/gcpriv.h b/src/coreclr/gc/gcpriv.h
+index 6c0071aa6..a06a359ec 100644
+--- a/src/coreclr/gc/gcpriv.h
++++ b/src/coreclr/gc/gcpriv.h
+@@ -144,7 +144,8 @@ inline void FATAL_GC_ERROR()
+ // For SunOS or illumos this is temporary, until we can add MAP_PRIVATE
+ // to the mmap() calls in unix/gcenv.unix.cpp  More details here:
+ //    https://github.com/dotnet/runtime/issues/104211
+-#if defined (HOST_64BIT) && !defined (BUILD_AS_STANDALONE) && !defined(__APPLE__) && !defined(__sun)
++// Browser linear memory cannot reserve the sparse virtual address range used by regions.
++#if defined (HOST_64BIT) && !defined(HOST_WASM) && !defined (BUILD_AS_STANDALONE) && !defined(__APPLE__) && !defined(__sun)
+ #define USE_REGIONS
+ #endif //HOST_64BIT && BUILD_AS_STANDALONE && !__APPLE__
  
-+#ifdef BACKGROUND_GC
-     if (!age_all_region_kinds)
-     {
- #ifdef MULTIPLE_HEAPS
-@@ -13234,6 +13235,7 @@ void gc_heap::age_free_regions (const char* msg)
- #endif //MULTIPLE_HEAPS
-         age_all_region_kinds = (hp->current_bgc_state == bgc_initialized);
-     }
-+#endif // BACKGROUND_GC
+diff --git a/src/coreclr/gc/unix/gcenv.unix.cpp b/src/coreclr/gc/unix/gcenv.unix.cpp
+index bc5f52e6e..1b529267f 100644
+--- a/src/coreclr/gc/unix/gcenv.unix.cpp
++++ b/src/coreclr/gc/unix/gcenv.unix.cpp
+@@ -1072,7 +1072,9 @@ uint64_t GetAvailablePhysicalMemory()
  
-     if (age_all_region_kinds)
+     // Get the physical memory available.
+ #if defined(TARGET_WASM)
+-    abort(); // Unreachable.
++    size_t used;
++    if (GetPhysicalMemoryUsed(&used) && g_totalPhysicalMemSize > used)
++        available = g_totalPhysicalMemSize - used;
+ #elif defined(__APPLE__)
+     uint32_t mem_free = 0;
+     size_t mem_free_length = sizeof(uint32_t);
+diff --git a/src/coreclr/gc/wasm/gcenv.wasm.cpp b/src/coreclr/gc/wasm/gcenv.wasm.cpp
+index 92e5cdf4b..56845136e 100644
+--- a/src/coreclr/gc/wasm/gcenv.wasm.cpp
++++ b/src/coreclr/gc/wasm/gcenv.wasm.cpp
+@@ -142,13 +142,22 @@ uint64_t GetTotalPhysicalMemory_Wasm()
+ 
+ size_t GetRestrictedPhysicalMemoryLimit()
+ {
+-    // We must return a valid value here since you can't "overcommit" memory in WASM.
++#ifdef TARGET_WASM64
++    // GetPhysicalMemoryLimit still returns the Emscripten linear-memory ceiling.
++    // Reporting it as a container limit also reserves several GiB of segments up front.
++    return 0;
++#else
+     return GetTotalPhysicalMemory_Wasm();
++#endif
+ }
+ 
+ bool GetPhysicalMemoryUsed(size_t* val)
+ {
+-    *val = __builtin_wasm_memory_size(0) * OS_PAGE_SIZE;
++#ifdef TARGET_BROWSER
++    *val = emscripten_get_heap_size();
++#else
++    *val = __builtin_wasm_memory_size(0) * 65536;
++#endif
+     if (*val == 0)
      {
+         // This overflow can happen when all 4GB of memory are in use.
 diff --git a/src/coreclr/nativeaot/Directory.Build.props b/src/coreclr/nativeaot/Directory.Build.props
 index 2d538f22f..4b4bde501 100644
 --- a/src/coreclr/nativeaot/Directory.Build.props
@@ -136,6 +174,60 @@ index ae76c7ba9..46cdfeaaa 100644
  #elif defined(TARGET_WASM)
  typedef uint32_t UIntTarget;
  #elif defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
+diff --git a/src/coreclr/nativeaot/Runtime/wasm/AllocFast.cpp b/src/coreclr/nativeaot/Runtime/wasm/AllocFast.cpp
+index bbebc169b..58241ed76 100644
+--- a/src/coreclr/nativeaot/Runtime/wasm/AllocFast.cpp
++++ b/src/coreclr/nativeaot/Runtime/wasm/AllocFast.cpp
+@@ -125,7 +125,7 @@ FCIMPL1(Object*, RhpNewFinalizable, MethodTable* pEEType)
+ }
+ FCIMPLEND
+ 
+-FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, int numElements)
++FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
+ {
+     Thread* pCurThread = ThreadStore::GetCurrentThread();
+     gc_alloc_context* acontext = pCurThread->GetAllocContext();
+@@ -136,7 +136,13 @@ FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, int numElements)
+         return nullptr;
+     }
+ 
+-#ifndef HOST_64BIT
++#ifdef HOST_64BIT
++    // Oversized lengths must go through the GC's checked slow path.
++    if (numElements > INT32_MAX)
++    {
++        return (Array*)AllocateObject(pShadowStack, pArrayEEType, 0, numElements);
++    }
++#else
+     // if the element count is <= 0x10000, no overflow is possible because the component size is
+     // <= 0xffff, and thus the product is <= 0xffff0000, and the base size is only ~12 bytes
+     if (numElements > 0x10000)
+@@ -164,14 +170,14 @@ FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, int numElements)
+ }
+ FCIMPLEND
+ 
+-FCIMPL2(Array*, RhpNewPtrArrayFast, MethodTable* pArrayEEType, int numElements)
++FCIMPL2(Array*, RhpNewPtrArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
+ {
+     // TODO: Implement. We call RhpNewArrayFast for now.
+     return (Array*)RhpNewArrayFast(pShadowStack, pArrayEEType, numElements);
+ }
+ FCIMPLEND
+ 
+-FCIMPL2(String*, RhNewString, MethodTable* pArrayEEType, int numElements)
++FCIMPL2(String*, RhNewString, MethodTable* pArrayEEType, intptr_t numElements)
+ {
+     // TODO: Implement. We call RhpNewArray for now since there's a bunch of TODOs in the places that matter anyway.
+     return (String*)RhpNewArrayFast(pShadowStack, pArrayEEType, numElements);
+@@ -258,7 +264,7 @@ FCIMPL1(Object*, RhpNewFastMisalign, MethodTable* pEEType)
+ }
+ FCIMPLEND
+ 
+-FCIMPL2(Array*, RhpNewArrayFastAlign8, MethodTable* pArrayEEType, int numElements)
++FCIMPL2(Array*, RhpNewArrayFastAlign8, MethodTable* pArrayEEType, intptr_t numElements)
+ {
+     Thread* pCurThread = ThreadStore::GetCurrentThread();
+     gc_alloc_context* acontext = pCurThread->GetAllocContext();
 diff --git a/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h b/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h
 index 021fedffa..e4292d3f1 100644
 --- a/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h
@@ -178,6 +270,74 @@ index 021fedffa..e4292d3f1 100644
  PLAT_ASM_OFFSET(0, REGDISPLAY, SP)
 +
 +#endif
+diff --git a/src/coreclr/nativeaot/Runtime/wasm/StackTrace.cpp b/src/coreclr/nativeaot/Runtime/wasm/StackTrace.cpp
+index 3aeecf1f2..414d54baf 100644
+--- a/src/coreclr/nativeaot/Runtime/wasm/StackTrace.cpp
++++ b/src/coreclr/nativeaot/Runtime/wasm/StackTrace.cpp
+@@ -22,9 +22,11 @@ EM_JS(int32_t, RhpGetCurrentBrowserThreadStackTrace, (void* pShadowStack, JSPoin
+ #ifdef TARGET_64BIT
+     const POINTER_SIZE = 8;
+     const POINTER_LOG2 = 3;
++    const writeWord = (address, value) => { HEAP64[address / 8] = BigInt(value || 0); };
+ #else
+     const POINTER_SIZE = 4;
+     const POINTER_LOG2 = 2;
++    const writeWord = (address, value) => { HEAP32[address / 4] = value; };
+ #endif
+     // Not ":wasm-function[" because of a WebKit Issue (WKI): https://bugs.webkit.org/show_bug.cgi?id=278991.
+     const WASM_FUNCTION_TEXT = "wasm-function[";
+@@ -85,9 +87,9 @@ EM_JS(int32_t, RhpGetCurrentBrowserThreadStackTrace, (void* pShadowStack, JSPoin
+                     }
+                 }
+ 
+-                Module.HEAP32[pOutputBuffer >>> 2] = wasmFunctionIndex; // Note that NaNs will turn into zeroes here
++                writeWord(pOutputBuffer, wasmFunctionIndex);
+                 pOutputBuffer += POINTER_SIZE;
+-                Module.HEAP32[pOutputBuffer >>> 2] = wasmFunctionOffset;
++                writeWord(pOutputBuffer, wasmFunctionOffset);
+                 pOutputBuffer += POINTER_SIZE;
+             }
+ 
+@@ -96,12 +98,12 @@ EM_JS(int32_t, RhpGetCurrentBrowserThreadStackTrace, (void* pShadowStack, JSPoin
+             const lengthInChunks = (2 * currentFrame.length + (POINTER_SIZE - 1)) >> POINTER_LOG2;
+ 
+             if (!isMeasurementPhase) {
+-                Module.HEAP32[pOutputBuffer >>> 2] = -currentFrame.length;
++                writeWord(pOutputBuffer, -currentFrame.length);
+                 pOutputBuffer += POINTER_SIZE;
+ 
+                 for (let i = 0; i < currentFrame.length; i++) // TODO-LLVM: is there a faster way to do this?
+                 {
+-                    Module.HEAP16[(pOutputBuffer >>> 1) + i] = currentFrame.charCodeAt(i);
++                    HEAPU16[pOutputBuffer / 2 + i] = currentFrame.charCodeAt(i);
+                 }
+                 pOutputBuffer += lengthInChunks * POINTER_SIZE;
+             }
+@@ -128,14 +130,22 @@ EM_JS(void, RhpInitializeStackTraceIpMap, (JSPointerType pEntries, int count), {
+     const POINTER_SIZE = 4;
+ #endif
+     for (let i = 0; i < count; i++) {
+-        const fptr = Module.HEAP32[pEntries >>> 2];
++#ifdef TARGET_64BIT
++        const fptr = Number(HEAPU64[pEntries / 8]);
++#else
++        const fptr = HEAPU32[pEntries / 4];
++#endif
+         const func = wasmTable.get(fptr);
+         let wasmFuncIndex = parseInt(func.name) + 2; // Add bias.
+         if (isNaN(wasmFuncIndex))
+             wasmFuncIndex = 0; // Be defensive against future extensions (e. g. JS Builtins) and WKI.
+ 
+         pEntries += POINTER_SIZE;
+-        Module.HEAP32[pEntries >>> 2] = wasmFuncIndex;
++#ifdef TARGET_64BIT
++        HEAP64[pEntries / 8] = BigInt(wasmFuncIndex);
++#else
++        HEAP32[pEntries / 4] = wasmFuncIndex;
++#endif
+         pEntries += POINTER_SIZE;
+     }
+ });
 diff --git a/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp b/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp
 index af450ec26..a5fb0d172 100644
 --- a/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp
@@ -207,6 +367,34 @@ index af450ec26..a5fb0d172 100644
  
  // Stub dispatch routine for dispatch to a vtable slot.
  FCIMPL2(void*, RhpVTableOffsetDispatch, Object* pObject, InterfaceDispatchCell* pCell)
+diff --git a/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/CompilerServices/FunctionPointerOps.cs b/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/CompilerServices/FunctionPointerOps.cs
+index b88f3eabf..dc9771f1f 100644
+--- a/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/CompilerServices/FunctionPointerOps.cs
++++ b/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/CompilerServices/FunctionPointerOps.cs
+@@ -11,7 +11,9 @@ namespace Internal.Runtime.CompilerServices
+ {
+     public static class FunctionPointerOps
+     {
+-#if TARGET_WASM
++#if TARGET_WASM64
++        private static readonly nint FatFunctionPointerOffset = unchecked((nint)long.MinValue);
++#elif TARGET_WASM
+         private const int FatFunctionPointerOffset = 1 << 31;
+ #else
+         private const int FatFunctionPointerOffset = 2;
+diff --git a/src/coreclr/nativeaot/System.Private.TypeLoader/src/Internal/Runtime/TypeLoader/TypeSystemContextFactory.cs b/src/coreclr/nativeaot/System.Private.TypeLoader/src/Internal/Runtime/TypeLoader/TypeSystemContextFactory.cs
+index 16eda3167..d72ec2dc0 100644
+--- a/src/coreclr/nativeaot/System.Private.TypeLoader/src/Internal/Runtime/TypeLoader/TypeSystemContextFactory.cs
++++ b/src/coreclr/nativeaot/System.Private.TypeLoader/src/Internal/Runtime/TypeLoader/TypeSystemContextFactory.cs
+@@ -39,6 +39,8 @@ public static TypeSystemContext Create()
+             TargetArchitecture.X86,
+ #elif TARGET_AMD64
+             TargetArchitecture.X64,
++#elif TARGET_WASM64
++            TargetArchitecture.Wasm64,
+ #elif TARGET_WASM
+             TargetArchitecture.Wasm32,
+ #elif TARGET_LOONGARCH64
 diff --git a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
 index 39bcf9365..51232c00c 100644
 --- a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
@@ -242,3 +430,59 @@ index 4b976bd92..35bbdc9bc 100644
              return JSGetNativeDisplayName(CultureInfo.CurrentUICulture.Name, cultureName);
  #else
              return IcuGetLocaleInfo(cultureName, LocaleStringData.LocalizedDisplayName, CultureInfo.CurrentUICulture.Name);
+diff --git a/src/native/libs/System.Globalization.Native/pal_collation.c b/src/native/libs/System.Globalization.Native/pal_collation.c
+index f9c6ef7f8..eb563e964 100644
+--- a/src/native/libs/System.Globalization.Native/pal_collation.c
++++ b/src/native/libs/System.Globalization.Native/pal_collation.c
+@@ -334,7 +334,7 @@ static UCollator* CloneCollatorWithOptions(const UCollator* pCollator, int32_t o
+         }
+ #else // !defined(STATIC_ICU)
+ 
+-#if HAVE_UCOL_CLONE
++#if HAVE_UCOL_CLONE || (defined(TARGET_WASM64) && U_ICU_VERSION_MAJOR_NUM >= 71)
+         pClonedCollator = ucol_clone(pCollator, pErr);
+ #else
+         pClonedCollator = ucol_safeClone(pCollator, NULL, NULL, pErr);
+diff --git a/src/native/libs/System.Native/pal_random.lib.js b/src/native/libs/System.Native/pal_random.lib.js
+index d346ff69b..8f90660bf 100644
+--- a/src/native/libs/System.Native/pal_random.lib.js
++++ b/src/native/libs/System.Native/pal_random.lib.js
+@@ -10,10 +10,10 @@ const DotNetEntropyLib = {
+             const batchedQuotaMax = 65536;
+ 
+             // Chrome doesn't want SharedArrayBuffer to be passed to crypto APIs
+-            const needTempBuf = typeof SharedArrayBuffer !== 'undefined' && Module.HEAPU8.buffer instanceof SharedArrayBuffer;
++            const needTempBuf = typeof SharedArrayBuffer !== 'undefined' && HEAPU8.buffer instanceof SharedArrayBuffer;
+             // if we need a temporary buffer, make one that is big enough and write into it from the beginning
+             // otherwise, use the wasm instance memory and write at the given 'buffer' pointer offset.
+-            const buf = needTempBuf ? new ArrayBuffer(bufferLength) : Module.HEAPU8.buffer;
++            const buf = needTempBuf ? new ArrayBuffer(bufferLength) : HEAPU8.buffer;
+             const offset = needTempBuf ? 0 : buffer;
+             // for modern web browsers
+             // map the work array to the memory buffer passed with the length
+@@ -23,7 +23,7 @@ const DotNetEntropyLib = {
+             }
+             if (needTempBuf) {
+                 // copy data out of the temporary buffer into the wasm instance memory
+-                const heapView = new Uint8Array(Module.HEAPU8.buffer, buffer, bufferLength);
++                const heapView = new Uint8Array(HEAPU8.buffer, buffer, bufferLength);
+                 heapView.set(new Uint8Array(buf));
+             }
+         }
+@@ -33,6 +33,7 @@ const DotNetEntropyLib = {
+     // so we stay with the plain Javascript implementation but rename to avoid changing random.c
+     // Revist if and when the Wasi HTTP or CLI proposal progresses (which contain a secure RNG in wasi-random)
+     // See https://github.com/WebAssembly/wasi-http and https://github.com/WebAssembly/wasi-random/blob/main/wit/random.wit
++    SystemJS_RandomBytes__sig: 'ipi',
+     SystemJS_RandomBytes: function (buffer, bufferLength) {
+         // check that we have crypto available
+         let cryptoAvailable = typeof crypto === 'object' && typeof crypto['getRandomValues'] === 'function';
+@@ -69,7 +70,7 @@ const DotNetEntropyLib = {
+         }
+ 
+         if (cryptoAvailable) {
+-            DOTNETENTROPY.getBatchedRandomValues(buffer, bufferLength)
++            DOTNETENTROPY.getBatchedRandomValues(Number(buffer), bufferLength)
+             return 0;
+         } else {
+             // we couldn't find a proper implementation, as Math.random() is not suitable

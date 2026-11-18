@@ -14,6 +14,8 @@ def main():
     parser.add_argument("--work", type=Path, required=True,
                         help="Work directory prepared by build-compiler.py")
     parser.add_argument("--em-cache", type=Path, required=True)
+    parser.add_argument("--icu", type=Path, required=True,
+                        help="Wasm64 ICU installation with include/unicode and lib/icudt.dat")
     parser.add_argument("--jobs", type=int, default=4)
     options = parser.parse_args()
     work = options.work.resolve()
@@ -21,6 +23,10 @@ def main():
     build = work / "Guest"
     if options.jobs < 1 or not (source / ".git").exists():
         parser.error("Prepare the compiler work directory and use a positive job count.")
+    icu = options.icu.resolve()
+    for asset in ("include/unicode/ucol.h", "lib/icudt.dat", "lib/libicui18n.a", "lib/libicuuc.a", "lib/libicudata.a"):
+        if not (icu / asset).is_file():
+            parser.error(f"Missing target ICU input: {icu / asset}")
     for tool in ("emcmake", "cmake", "ninja"):
         if not shutil.which(tool):
             parser.error(f"Activate the project's Emscripten SDK and place {tool} on PATH.")
@@ -36,7 +42,7 @@ def main():
     environment = dict(os.environ, EM_CACHE=str(options.em_cache.resolve()))
     flags = "-m64 -pthread -msimd128"
     subprocess.run(["emcmake", "cmake", "-G", "Ninja", "-S", "src/coreclr", "-B", str(build),
-                    "-DCLR_CMAKE_TARGET_ARCH=wasm", "-DCLR_CMAKE_TARGET_OS=browser",
+                    f"-DCMAKE_ICU_DIR={icu}", "-DCLR_CMAKE_TARGET_ARCH=wasm", "-DCLR_CMAKE_TARGET_OS=browser",
                     "-DCMAKE_BUILD_TYPE=Release", "-DCLR_CMAKE_RUNTIME_CORECLR=ON",
                     "-DCLR_CMAKE_WASM_JS_EH=ON", f"-DCMAKE_C_FLAGS={flags}",
                     f"-DCMAKE_CXX_FLAGS={flags}", f"-DCMAKE_ASM_FLAGS={flags}",
@@ -44,9 +50,10 @@ def main():
                     f"-DCMAKE_INSTALL_PREFIX={work / 'Target'}"], cwd=source, env=environment, check=True)
     subprocess.run(["cmake", "--build", str(build), "--parallel", str(options.jobs), "--target",
                     "PortableRuntime", "standalonegc-disabled", "aotminipal", "bootstrapperdll",
-                    "EmulatedExceptionHandling", "StackTraceIpCanary"],
+                    "EmulatedExceptionHandling", "StackTraceIpCanary", "System.Native-Static",
+                    "System.Globalization.Native-Static", "System.Globalization.Native.Icudt"],
                    cwd=source, env=environment, check=True)
-    subprocess.run(["./dotnet.sh", "build", "src/coreclr/nativeaot/System.Private.CoreLib/src/System.Private.CoreLib.csproj",
+    subprocess.run(["./dotnet.sh", "build", "src/coreclr/nativeaot/System.Private.StackTraceMetadata/src/System.Private.StackTraceMetadata.csproj",
                     "-c", "Release", f"-p:IntermediatesDir={build}", "-p:Platform=wasm64",
                     "-p:TargetArchitecture=wasm64", "-p:TargetOS=browser", "-p:TargetsWasm=true",
                     "-p:TargetsSingleThreadedWasm=true", "-p:RunAnalyzers=false",
