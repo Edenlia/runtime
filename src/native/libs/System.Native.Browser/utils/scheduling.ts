@@ -24,23 +24,19 @@ export async function runBackgroundTimers(): Promise<void> {
 
 export function abortBackgroundTimers(): void {
     if (_ems_.DOTNET.lastScheduledTimerId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledTimerId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledTimerId);
         _ems_.DOTNET.lastScheduledTimerId = undefined;
     }
     if (_ems_.DOTNET.lastScheduledThreadPoolId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledThreadPoolId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledThreadPoolId);
         _ems_.DOTNET.lastScheduledThreadPoolId = undefined;
     }
     if (_ems_.DOTNET.lastScheduledFinalizationId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledFinalizationId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledFinalizationId);
         _ems_.DOTNET.lastScheduledFinalizationId = undefined;
     }
     if (_ems_.DOTNET.lastScheduledDiagnosticServerId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledDiagnosticServerId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledDiagnosticServerId);
         _ems_.DOTNET.lastScheduledDiagnosticServerId = undefined;
     }
 }

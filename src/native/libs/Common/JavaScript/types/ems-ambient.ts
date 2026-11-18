@@ -105,6 +105,7 @@ export type EmsAmbientSymbolsType = EmscriptenModuleInternal & {
     ___trap: () => void;
     ___funcs_on_exit: () => void;
     safeSetTimeout: (func: Function, timeout: number) => number;
+    dotnetSafeClearTimeout: (id: number) => void;
     exitJS: (status: number, implicit?: boolean | number) => void;
     runtimeKeepalivePop: () => void;
     runtimeKeepalivePush: () => void;

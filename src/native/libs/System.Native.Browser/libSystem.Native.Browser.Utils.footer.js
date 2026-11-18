@@ -60,6 +60,19 @@ function libBrowserUtilsFactory() {
     }
 
     autoAddDeps(mergeBrowserUtils, "$BROWSER_UTILS");
+
+    // SDK 6.0.2 returns a native timeout handle; newer SDKs own a logical-id map
+    // and release the keepalive in safeClearTimeout. Select that protocol at link time.
+    const hasSafeClearTimeout = typeof LibraryManager.library.$safeClearTimeout !== "undefined";
+    mergeBrowserUtils.$dotnetSafeClearTimeout = hasSafeClearTimeout
+        ? (id) => safeClearTimeout(id)
+        : (id) => {
+            clearTimeout(id);
+            runtimeKeepalivePop();
+        };
+    mergeBrowserUtils.$dotnetSafeClearTimeout__deps = hasSafeClearTimeout
+        ? ["$safeClearTimeout"] : ["$runtimeKeepalivePop"];
+    commonDeps.push("$dotnetSafeClearTimeout");
     addToLibrary(mergeBrowserUtils);
 }
 

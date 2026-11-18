@@ -9,8 +9,7 @@ export function SystemJS_ScheduleTimer(shortestDueTimeMs: number): void {
         return;
     }
     if (_ems_.DOTNET.lastScheduledTimerId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledTimerId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledTimerId);
         _ems_.DOTNET.lastScheduledTimerId = undefined;
     }
     _ems_.DOTNET.lastScheduledTimerId = _ems_.safeSetTimeout(SystemJS_ScheduleTimerTick, shortestDueTimeMs);
@@ -18,6 +17,7 @@ export function SystemJS_ScheduleTimer(shortestDueTimeMs: number): void {
     function SystemJS_ScheduleTimerTick(): void {
         try {
             _ems_.DOTNET.lastScheduledTimerId = undefined;
+            if (_ems_.ABORT || _ems_.DOTNET.isAborting) return;
             _ems_._SystemJS_ExecuteTimerCallback();
         } catch (error: any) {
             // do not propagate ExitStatus exception
@@ -35,8 +35,7 @@ export function SystemJS_ScheduleBackgroundJob(): void {
         return;
     }
     if (_ems_.DOTNET.lastScheduledThreadPoolId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledThreadPoolId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledThreadPoolId);
         _ems_.DOTNET.lastScheduledThreadPoolId = undefined;
     }
     _ems_.DOTNET.lastScheduledThreadPoolId = _ems_.safeSetTimeout(SystemJS_ScheduleBackgroundJobTick, 0);
@@ -44,6 +43,7 @@ export function SystemJS_ScheduleBackgroundJob(): void {
     function SystemJS_ScheduleBackgroundJobTick(): void {
         try {
             _ems_.DOTNET.lastScheduledThreadPoolId = undefined;
+            if (_ems_.ABORT || _ems_.DOTNET.isAborting) return;
             _ems_._SystemJS_ExecuteBackgroundJobCallback();
         } catch (error: any) {
             // do not propagate ExitStatus exception
@@ -61,8 +61,7 @@ export function SystemJS_ScheduleFinalization(): void {
         return;
     }
     if (_ems_.DOTNET.lastScheduledFinalizationId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledFinalizationId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledFinalizationId);
         _ems_.DOTNET.lastScheduledFinalizationId = undefined;
     }
     _ems_.DOTNET.lastScheduledFinalizationId = _ems_.safeSetTimeout(SystemJS_ScheduleFinalizationTick, 0);
@@ -70,6 +69,7 @@ export function SystemJS_ScheduleFinalization(): void {
     function SystemJS_ScheduleFinalizationTick(): void {
         try {
             _ems_.DOTNET.lastScheduledFinalizationId = undefined;
+            if (_ems_.ABORT || _ems_.DOTNET.isAborting) return;
             _ems_._SystemJS_ExecuteFinalizationCallback();
         } catch (error: any) {
             // do not propagate ExitStatus exception
@@ -90,8 +90,7 @@ export function SystemJS_ScheduleDiagnosticServer(delayMs: number): void {
         return;
     }
     if (_ems_.DOTNET.lastScheduledDiagnosticServerId) {
-        globalThis.clearTimeout(_ems_.DOTNET.lastScheduledDiagnosticServerId);
-        _ems_.runtimeKeepalivePop();
+        _ems_.dotnetSafeClearTimeout(_ems_.DOTNET.lastScheduledDiagnosticServerId);
         _ems_.DOTNET.lastScheduledDiagnosticServerId = undefined;
     }
     _ems_.DOTNET.lastScheduledDiagnosticServerId = _ems_.safeSetTimeout(SystemJS_ScheduleDiagnosticServerTick, delayMs);
@@ -99,6 +98,7 @@ export function SystemJS_ScheduleDiagnosticServer(delayMs: number): void {
     function SystemJS_ScheduleDiagnosticServerTick(): void {
         try {
             _ems_.DOTNET.lastScheduledDiagnosticServerId = undefined;
+            if (_ems_.ABORT || _ems_.DOTNET.isAborting) return;
             _ems_._SystemJS_ExecuteDiagnosticServerCallback();
         } catch (error: any) {
             // do not propagate ExitStatus exception
