@@ -43,6 +43,104 @@ index 9c9f72c99..f24894767 100644
  #else
          const int FAT_POINTER_MASK = 0x2;
  #endif // TARGET_LLVM_WASM32
+diff --git a/src/coreclr/jit/llvm.cpp b/src/coreclr/jit/llvm.cpp
+index 8a12a6016..b22d99288 100644
+--- a/src/coreclr/jit/llvm.cpp
++++ b/src/coreclr/jit/llvm.cpp
+@@ -298,13 +298,13 @@ bool Llvm::helperCallMayVirtuallyUnwind(CorInfoHelpFunc helperFunc) const
+         { FUNC(CORINFO_HELP_NEW_MDARR_RARE) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_INT, CORINFO_TYPE_PTR }, HFIF_SS_ARG },
+ 
+         // Runtime export, implemented in "Runtime.Base\src\System\Runtime\RuntimeExports.cs".
+-        { FUNC(CORINFO_HELP_NEWARR_1_DIRECT) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_INT }, HFIF_SS_ARG },
++        { FUNC(CORINFO_HELP_NEWARR_1_DIRECT) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_NATIVEINT }, HFIF_SS_ARG },
+         { FUNC(CORINFO_HELP_NEWARR_1_MAYBEFROZEN) },
+ 
+         // Implemented in "Runtime\wasm\AllocFast.cpp".
+-        { FUNC(CORINFO_HELP_NEWARR_1_PTR) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_INT }, HFIF_SS_ARG },
+-        { FUNC(CORINFO_HELP_NEWARR_1_VC) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_INT }, HFIF_SS_ARG },
+-        { FUNC(CORINFO_HELP_NEWARR_1_ALIGN8) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_INT }, HFIF_SS_ARG },
++        { FUNC(CORINFO_HELP_NEWARR_1_PTR) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_NATIVEINT }, HFIF_SS_ARG },
++        { FUNC(CORINFO_HELP_NEWARR_1_VC) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_NATIVEINT }, HFIF_SS_ARG },
++        { FUNC(CORINFO_HELP_NEWARR_1_ALIGN8) CORINFO_TYPE_CLASS, { CORINFO_TYPE_PTR, CORINFO_TYPE_NATIVEINT }, HFIF_SS_ARG },
+ 
+         // NYI in NativeAOT.
+         { FUNC(CORINFO_HELP_STRCNS) },
+@@ -737,9 +737,9 @@ const char* Llvm::GetMangledMethodName(CORINFO_METHOD_HANDLE methodHandle)
+     return CallEEApi<EEAI_GetMangledMethodName, const char*>(m_pEECorInfo, methodHandle);
+ }
+ 
+-const char* Llvm::GetMangledSymbolName(void* symbol)
++const char* Llvm::GetMangledSymbolName(void* symbol, int64_t* wasm64PointerTag)
+ {
+-    return CallEEApi<EEAI_GetMangledSymbolName, const char*>(m_pEECorInfo, symbol);
++    return CallEEApi<EEAI_GetMangledSymbolName, const char*>(m_pEECorInfo, symbol, wasm64PointerTag);
+ }
+ 
+ const char* Llvm::GetMangledFilterFuncletName(unsigned index)
+diff --git a/src/coreclr/jit/llvm.h b/src/coreclr/jit/llvm.h
+index 68b9e5c71..37df87f65 100644
+--- a/src/coreclr/jit/llvm.h
++++ b/src/coreclr/jit/llvm.h
+@@ -401,7 +401,7 @@ private:
+     // Raw Jit-EE interface functions.
+     //
+     const char* GetMangledMethodName(CORINFO_METHOD_HANDLE methodHandle);
+-    const char* GetMangledSymbolName(void* symbol);
++    const char* GetMangledSymbolName(void* symbol, int64_t* wasm64PointerTag = nullptr);
+     const char* GetMangledFilterFuncletName(unsigned index);
+     bool GetSignatureForMethodSymbol(CORINFO_GENERIC_HANDLE symbolHandle, CORINFO_SIG_INFO* pSig);
+     void AddCodeReloc(void* handle);
+@@ -659,7 +659,7 @@ private:
+     Value* getOrCreateExceptionThrownAddressValue();
+ 
+     llvm::GlobalVariable* getOrCreateDataSymbol(StringRef symbolName, bool isThreadLocal = false);
+-    llvm::GlobalValue* getOrCreateSymbol(CORINFO_GENERIC_HANDLE symbolHandle, bool isThreadLocal = false);
++    llvm::GlobalValue* getOrCreateSymbol(CORINFO_GENERIC_HANDLE symbolHandle, bool isThreadLocal = false, int64_t* wasm64PointerTag = nullptr);
+ 
+     Value* gepOrAddr(Value* addr, unsigned offset);
+     Value* gepOrAddrInBounds(Value* addr, unsigned offset);
+diff --git a/src/coreclr/jit/llvmcodegen.cpp b/src/coreclr/jit/llvmcodegen.cpp
+index 7ed301a31..8ab568d6b 100644
+--- a/src/coreclr/jit/llvmcodegen.cpp
++++ b/src/coreclr/jit/llvmcodegen.cpp
+@@ -1228,7 +1228,9 @@ void Llvm::buildLocalVar(GenTreeLclVar* lclVar)
+     // Implicit truncating from long to int.
+     if ((varDsc->TypeGet() == TYP_LONG) && lclVar->TypeIs(TYP_INT))
+     {
+-        llvmRef = _builder.CreateTrunc(llvmRef, Type::getInt32Ty(m_context->Context));
++        Type* intType = Type::getInt32Ty(m_context->Context);
++        llvmRef = llvmRef->getType()->isPointerTy() ? _builder.CreatePtrToInt(llvmRef, intType)
++                                                    : _builder.CreateTrunc(llvmRef, intType);
+     }
+ 
+     mapGenTreeToValue(lclVar, llvmRef);
+@@ -1810,7 +1812,13 @@ void Llvm::buildIntegralConst(GenTreeIntConCommon* node)
+     Value* constValue;
+     if (node->IsIconHandle())
+     {
+-        constValue = getOrCreateSymbol(CORINFO_GENERIC_HANDLE(node->AsIntCon()->IconValue()));
++        int64_t pointerTag = 0;
++        constValue = getOrCreateSymbol(CORINFO_GENERIC_HANDLE(node->AsIntCon()->IconValue()), false, &pointerTag);
++        if (pointerTag != 0)
++        {
++            constValue = _builder.CreateXor(_builder.CreatePtrToInt(constValue, getIntPtrLlvmType()),
++                                            getIntPtrConst(pointerTag));
++        }
+     }
+     else
+     {
+@@ -3265,9 +3273,9 @@ llvm::GlobalVariable* Llvm::getOrCreateDataSymbol(StringRef symbolName, bool isT
+     return symbol;
+ }
+ 
+-llvm::GlobalValue* Llvm::getOrCreateSymbol(CORINFO_GENERIC_HANDLE symbolHandle, bool isThreadLocal)
++llvm::GlobalValue* Llvm::getOrCreateSymbol(CORINFO_GENERIC_HANDLE symbolHandle, bool isThreadLocal, int64_t* wasm64PointerTag)
+ {
+-    StringRef symbolName = GetMangledSymbolName(symbolHandle);
++    StringRef symbolName = GetMangledSymbolName(symbolHandle, wasm64PointerTag);
+     AddCodeReloc(symbolHandle);
+ 
+     CORINFO_SIG_INFO sig;
 diff --git a/src/coreclr/jit/target.h b/src/coreclr/jit/target.h
 index cc535193a..11005aebe 100644
 --- a/src/coreclr/jit/target.h
@@ -97,8 +195,37 @@ index d4a49e764..8bd073527 100644
                      return new LayoutInt(8);
                  case TargetArchitecture.X86:
                      return new LayoutInt(4);
+diff --git a/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/FatFunctionPointerNode.cs b/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/FatFunctionPointerNode.cs
+index 7428f4a8a..dff30bb71 100644
+--- a/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/FatFunctionPointerNode.cs
++++ b/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/FatFunctionPointerNode.cs
+@@ -36,6 +36,8 @@ public void AppendMangledName(NameMangler nameMangler, Utf8StringBuilder sb)
+             sb.Append(prefix).Append(nameMangler.GetMangledMethodName(Method));
+         }
+ 
++        public long Wasm64PointerTag => Method.Context.Target.Architecture == TargetArchitecture.Wasm64 ? long.MinValue : 0;
++
+         int ISymbolDefinitionNode.Offset => 0;
+         int ISymbolNode.Offset => Method.Context.Target.Architecture == TargetArchitecture.Wasm32 ? 1 << 31 : 2;
+ 
+diff --git a/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/Target_Wasm/WasmEmitter.cs b/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/Target_Wasm/WasmEmitter.cs
+index 7bbfe8c69..ba14cec25 100644
+--- a/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/Target_Wasm/WasmEmitter.cs
++++ b/src/coreclr/tools/aot/ILCompiler.Compiler/Compiler/DependencyAnalysis/Target_Wasm/WasmEmitter.cs
+@@ -23,6 +23,11 @@ public void EmitCctorCheck(NodeFactory factory, uint nonGcStaticBaseLocal, uint
+             EmitNaturalAddConst(-NonGCStaticsNode.GetClassConstructorContextSize(factory.Target));
+             EmitLocalTee(cctorContextLocal);
+             EmitLoad(GetNaturalIntType());
++            if (_is64Bit)
++            {
++                EmitI64Const(0);
++                Builder.EmitByte(0x52); // i64.ne produces the i32 condition required by if.
++            }
+             EmitIf();
+             {
+                 EmitLocalGet(0); // Shadow stack.
 diff --git a/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs b/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
-index 1cbae0e1d..9f4e03010 100644
+index 1cbae0e1d..f3acb059e 100644
 --- a/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
 +++ b/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
 @@ -73,6 +73,11 @@ public void WriteObject(string objectFilePath)
@@ -138,7 +265,17 @@ index 1cbae0e1d..9f4e03010 100644
  
                  uint segmentSize = 0;
                  ref LinkingSection linkingSection = ref linkingSections[linkingSectionIndex];
-@@ -722,13 +727,9 @@ private WasmRelocationKind GetWasmRelocationKind(ref readonly Relocation relocat
+@@ -557,7 +562,8 @@ private unsafe void WriteRelocationSectionForSection(Stream stream, WasmSection
+                                 size += WriteULeb128(stream, (uint)symbolIndex);
+                             }
+ 
+-                            long addend = relocation.Target.Offset;
++                            long addend = _is64Bit && relocation.Target is FatFunctionPointerNode fat
++                                ? fat.Wasm64PointerTag : relocation.Target.Offset;
+                             fixed (void* location = &chunk.Content[relocation.Offset])
+                             {
+                                 addend += Relocation.ReadValue(relocation.RelocType, location);
+@@ -722,13 +728,9 @@ private WasmRelocationKind GetWasmRelocationKind(ref readonly Relocation relocat
              switch (relocation.RelocType)
              {
                  case RelocType.IMAGE_REL_BASED_HIGHLOW:
@@ -189,3 +326,31 @@ index ffea9c9c3..8887f17f9 100644
          internal void SetOptions(IEnumerable<KeyValuePair<string, string>> options)
          {
              foreach ((string name, string value) in options)
+diff --git a/src/coreclr/tools/aot/ILCompiler.RyuJit/JitInterface/CorInfoImpl.Llvm.cs b/src/coreclr/tools/aot/ILCompiler.RyuJit/JitInterface/CorInfoImpl.Llvm.cs
+index 5ea4cf525..46e8b512e 100644
+--- a/src/coreclr/tools/aot/ILCompiler.RyuJit/JitInterface/CorInfoImpl.Llvm.cs
++++ b/src/coreclr/tools/aot/ILCompiler.RyuJit/JitInterface/CorInfoImpl.Llvm.cs
+@@ -56,11 +56,13 @@ private static byte[] AppendNullByte(ReadOnlySpan<byte> inputArray)
+         }
+ 
+         [UnmanagedCallersOnly]
+-        public static byte* getMangledSymbolName(IntPtr thisHandle, void* symbolHandle)
++        public static byte* getMangledSymbolName(IntPtr thisHandle, void* symbolHandle, long* wasm64PointerTag)
+         {
+             CorInfoImpl _this = GetThis(thisHandle);
+             var node = (ISymbolNode)_this.HandleToObject(symbolHandle);
+ 
++            if (wasm64PointerTag != null)
++                *wasm64PointerTag = node is FatFunctionPointerNode fat ? fat.Wasm64PointerTag : 0;
+             Utf8StringBuilder sb = new Utf8StringBuilder();
+             node.AppendMangledName(_this._compilation.NameMangler, sb);
+ 
+@@ -434,7 +436,7 @@ private static void JitInitializeLlvm()
+         {
+             void** jitImports = stackalloc void*[(int)EEApiId.EEAI_Count + 1];
+             jitImports[(int)EEApiId.EEAI_GetMangledMethodName] = (delegate* unmanaged<IntPtr, CORINFO_METHOD_STRUCT_*, byte*>)&getMangledMethodName;
+-            jitImports[(int)EEApiId.EEAI_GetMangledSymbolName] = (delegate* unmanaged<IntPtr, void*, byte*>)&getMangledSymbolName;
++            jitImports[(int)EEApiId.EEAI_GetMangledSymbolName] = (delegate* unmanaged<IntPtr, void*, long*, byte*>)&getMangledSymbolName;
+             jitImports[(int)EEApiId.EEAI_GetMangledFilterFuncletName] = (delegate* unmanaged<IntPtr, uint, byte*>)&getMangledFilterFuncletName;
+             jitImports[(int)EEApiId.EEAI_GetSignatureForMethodSymbol] = (delegate* unmanaged<IntPtr, void*, CORINFO_SIG_INFO*, int>)&getSignatureForMethodSymbol;
+             jitImports[(int)EEApiId.EEAI_AddCodeReloc] = (delegate* unmanaged<IntPtr, void*, void>)&addCodeReloc;
