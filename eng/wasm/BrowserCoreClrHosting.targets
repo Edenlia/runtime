@@ -1,0 +1,10 @@
+<Project InitialTargets="ValidateBrowserCoreClrHosting">
+  <Target Name="ValidateBrowserCoreClrHosting">
+    <Error Condition="'$(WasmNativePthreads)' != '' and '$(WasmNativePthreads)' != 'true' and '$(WasmNativePthreads)' != 'false'"
+           Text="WasmNativePthreads must be true or false." />
+    <Error Condition="'$(WasmNativePthreads)' == 'true' and '$(IsInBuildToolProject)' != 'true' and ('$(TargetsWasm64)' != 'true' or '$(TargetOS)' != 'browser' or '$(RuntimeFlavor)' != 'CoreCLR')"
+           Text="WasmNativePthreads currently supports browser/CoreCLR/wasm64 only; it does not enable CLR managed multithreading." />
+    <Error Condition="'$(WasmNativePthreads)' == 'true' and '$(IsInBuildToolProject)' != 'true' and ('$(WasmEnableThreads)' == 'true' or '$(FeatureMultithreading)' == 'true')"
+           Text="The native pthread hosting profile requires one managed runtime thread." />
+  </Target>
+</Project>
