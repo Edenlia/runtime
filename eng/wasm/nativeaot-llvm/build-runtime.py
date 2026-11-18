@@ -40,6 +40,10 @@ def main():
         subprocess.run(["git", "apply", "--check", str(patch)], cwd=source, check=True)
         subprocess.run(["git", "apply", str(patch)], cwd=source, check=True)
     environment = dict(os.environ, EM_CACHE=str(options.em_cache.resolve()))
+    # Clang searches CPATH even in a cross build. Host Homebrew or SDK headers
+    # are not part of the Emscripten sysroot or the selected target ICU.
+    for name in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH"):
+        environment.pop(name, None)
     flags = "-m64 -pthread -msimd128"
     subprocess.run(["emcmake", "cmake", "-G", "Ninja", "-S", "src/coreclr", "-B", str(build),
                     f"-DCMAKE_ICU_DIR={icu}", "-DCLR_CMAKE_TARGET_ARCH=wasm", "-DCLR_CMAKE_TARGET_OS=browser",
