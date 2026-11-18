@@ -1,0 +1,191 @@
+diff --git a/src/coreclr/jit/CMakeLists.txt b/src/coreclr/jit/CMakeLists.txt
+index 239b3b7b1..454bbd6bc 100644
+--- a/src/coreclr/jit/CMakeLists.txt
++++ b/src/coreclr/jit/CMakeLists.txt
+@@ -748,9 +748,10 @@ if (CLR_CMAKE_BUILD_LLVM_JIT)
+     target_compile_definitions(clrjit_universal_llvm32_${ARCH_HOST_NAME} PRIVATE TARGET_LLVM TARGET_LLVM_WASM32)
+     install_clr(TARGETS clrjit_universal_llvm32_${ARCH_HOST_NAME} DESTINATIONS . COMPONENT llvmjit)
+ 
+-    # Uncomment to enable 8 byte pointer size version of the wasm clrjit.dll.
+-    # create_standalone_jit(TARGET clrjit_universal_wasm64_${ARCH_HOST_NAME} OS universal ARCH wasm64 DESTINATIONS .)
+-    # install_clr(TARGETS clrjit_universal_wasm64_${ARCH_HOST_NAME} DESTINATIONS . COMPONENT llvmjit)
++    create_standalone_jit(TARGET clrjit_universal_llvm64_${ARCH_HOST_NAME} OS universal ARCH wasm64 CMAKE_CXX_STANDARD 17 DESTINATIONS .)
++    target_compile_definitions(clrjit_universal_llvm64_${ARCH_HOST_NAME} PRIVATE TARGET_LLVM TARGET_LLVM_WASM64)
++    install_clr(TARGETS clrjit_universal_llvm64_${ARCH_HOST_NAME} DESTINATIONS . COMPONENT llvmjit)
++
+ endif (CLR_CMAKE_BUILD_LLVM_JIT)
+ 
+ if (CLR_CMAKE_TARGET_UNIX)
+diff --git a/src/coreclr/jit/importercalls.cpp b/src/coreclr/jit/importercalls.cpp
+index 507eeac73..c45f94d47 100644
+--- a/src/coreclr/jit/importercalls.cpp
++++ b/src/coreclr/jit/importercalls.cpp
+@@ -9616,7 +9616,8 @@ bool Compiler::impTailCallRetTypeCompatible(bool                     allowWideni
+         return true;
+     }
+ 
+-#ifdef TARGET_64BIT
++#if defined(TARGET_64BIT) && !defined(TARGET_LLVM)
++    // Register-return compatibility below is specific to native-register ABIs.
+     // Jit64 compat:
+     if (callerRetType == TYP_VOID)
+     {
+diff --git a/src/coreclr/jit/indirectcalltransformer.cpp b/src/coreclr/jit/indirectcalltransformer.cpp
+index 9c9f72c99..f24894767 100644
+--- a/src/coreclr/jit/indirectcalltransformer.cpp
++++ b/src/coreclr/jit/indirectcalltransformer.cpp
+@@ -476,7 +476,7 @@ private:
+ #if defined(TARGET_LLVM_WASM32)
+         const int FAT_POINTER_MASK = 0x80000000;
+ #elif defined(TARGET_LLVM_WASM64)
+-        const int FAT_POINTER_MASK = 0x8000000000000000;
++        static constexpr int64_t FAT_POINTER_MASK = INT64_MIN;
+ #else
+         const int FAT_POINTER_MASK = 0x2;
+ #endif // TARGET_LLVM_WASM32
+diff --git a/src/coreclr/jit/target.h b/src/coreclr/jit/target.h
+index cc535193a..11005aebe 100644
+--- a/src/coreclr/jit/target.h
++++ b/src/coreclr/jit/target.h
+@@ -339,7 +339,7 @@ public:
+     }
+ #endif
+ 
+-#if !defined(TARGET_X86) && !defined(TARGET_LLVM_WASM32)
++#if REGMASK_BITS != 32
+     explicit operator unsigned int() const
+     {
+         return (unsigned int)low;
+diff --git a/src/coreclr/tools/Common/CommandLineHelpers.cs b/src/coreclr/tools/Common/CommandLineHelpers.cs
+index e52d29eee..ecef05ad9 100644
+--- a/src/coreclr/tools/Common/CommandLineHelpers.cs
++++ b/src/coreclr/tools/Common/CommandLineHelpers.cs
+@@ -116,6 +116,7 @@ public static TargetArchitecture GetTargetArchitecture(string token)
+                     "arm64" => TargetArchitecture.ARM64,
+                     "loongarch64" => TargetArchitecture.LoongArch64,
+                     "wasm" => TargetArchitecture.Wasm32,
++                    "wasm64" => TargetArchitecture.Wasm64,
+                     "riscv64" => TargetArchitecture.RiscV64,
+                     _ => throw new CommandLineException($"Target architecture '{token}' is not supported")
+                 };
+diff --git a/src/coreclr/tools/Common/TypeSystem/Common/TargetDetails.cs b/src/coreclr/tools/Common/TypeSystem/Common/TargetDetails.cs
+index d4a49e764..8bd073527 100644
+--- a/src/coreclr/tools/Common/TypeSystem/Common/TargetDetails.cs
++++ b/src/coreclr/tools/Common/TypeSystem/Common/TargetDetails.cs
+@@ -80,6 +80,7 @@ public int PointerSize
+                     case TargetArchitecture.X64:
+                     case TargetArchitecture.LoongArch64:
+                     case TargetArchitecture.RiscV64:
++                    case TargetArchitecture.Wasm64:
+                         return 8;
+                     case TargetArchitecture.ARM:
+                     case TargetArchitecture.X86:
+@@ -95,7 +96,7 @@ public bool SupportsRelativePointers
+         {
+             get
+             {
+-                return Architecture != TargetArchitecture.Wasm32;
++                return !IsWasm;
+             }
+         }
+ 
+@@ -288,6 +289,7 @@ public LayoutInt GetObjectAlignment(LayoutInt fieldAlignment)
+                 case TargetArchitecture.ARM64:
+                 case TargetArchitecture.LoongArch64:
+                 case TargetArchitecture.RiscV64:
++                case TargetArchitecture.Wasm64:
+                     return new LayoutInt(8);
+                 case TargetArchitecture.X86:
+                     return new LayoutInt(4);
+diff --git a/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs b/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
+index 1cbae0e1d..9f4e03010 100644
+--- a/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
++++ b/src/coreclr/tools/aot/ILCompiler.LLVM/CodeGen/WasmObjectWriter.cs
+@@ -73,6 +73,11 @@ public void WriteObject(string objectFilePath)
+             WriteWasmSection(WasmSectionId.Custom, stream, static (w, s) => w.WriteLinkingSection(s));
+             WriteRelocationSectionForSection(stream, _codeWasmSection);
+             WriteRelocationSectionForSection(stream, _dataWasmSection);
++            if (_is64Bit)
++            {
++                WriteWasmSection(WasmSectionId.Custom, stream, static (_, s) =>
++                    WriteByteVector(s, "target_features"u8) + WriteULeb128(s, 1) + WriteByte(s, (byte)'+') + WriteByteVector(s, "memory64"u8));
++            }
+         }
+ 
+         private void AddLinkingSection(ref WasmSection wasmSection, ObjectNodeSection section, ISymbolDefinitionNode sectionSymbol, ObjectData data)
+@@ -202,11 +207,11 @@ private uint WriteImportSection(Stream stream)
+         {
+             ReadOnlySpan<byte> defaultImportModuleName = "env"u8;
+ 
+-            // Import memory so that the data segments (and code) can reference it. // TODO-LLVM: 64 bit support.
++            // Import memory so that the data segments (and code) can reference it.
+             uint size = WriteULeb128(stream, 1 + _undefinedFunctionsCount);
+             size += WriteByteVector(stream, defaultImportModuleName);
+             size += WriteByteVector(stream, "__linear_memory"u8);
+-            size += WriteBytes(stream, [0x02, 0x00, 0x01]); // memtype: {min: 0x01, max: infinite}.
++            size += WriteBytes(stream, [0x02, _is64Bit ? (byte)0x04 : (byte)0, 0x01]); // memtype: {min: 0x01, max: infinite}.
+ 
+             uint importedFunctionIndex = 0;
+             foreach (ref SymbolInfo symbol in _symbols.AsSpan())
+@@ -347,8 +352,8 @@ private uint WriteDataSection(Stream stream)
+                 size += WriteByte(stream, 0);
+                 // This is the place for the constant expression denoting the offset at which the content
+                 // from this segment should be copied into linear memory. Since we are producing an object
+-                // file, where it is by definition unknown, we just fill the field with a dummy "i32.0; end".
+-                size += WriteBytes(stream, [0x41, 0x00, 0x0B]); // TODO-LLVM: does 64 bit need i64.0?
++                // file, where it is by definition unknown, we just fill the field with a zero offset of the memory address type.
++                size += WriteBytes(stream, [_is64Bit ? (byte)0x42 : (byte)0x41, 0x00, 0x0B]);
+ 
+                 uint segmentSize = 0;
+                 ref LinkingSection linkingSection = ref linkingSections[linkingSectionIndex];
+@@ -722,13 +727,9 @@ private WasmRelocationKind GetWasmRelocationKind(ref readonly Relocation relocat
+             switch (relocation.RelocType)
+             {
+                 case RelocType.IMAGE_REL_BASED_HIGHLOW:
+-                    if (SymbolInfo.IsFunctionSymbol(relocation.Target))
+-                    {
+-                        return _is64Bit ? R_WASM_TABLE_INDEX_I64 : R_WASM_TABLE_INDEX_I32;
+-                    }
+-
+-                    Debug.Assert(SymbolInfo.IsDataSymbol(relocation.Target));
+-                    return _is64Bit ? R_WASM_MEMORY_ADDR_I64 : R_WASM_MEMORY_ADDR_I32;
++                    return SymbolInfo.IsFunctionSymbol(relocation.Target) ? R_WASM_TABLE_INDEX_I32 : R_WASM_MEMORY_ADDR_I32;
++                case RelocType.IMAGE_REL_BASED_DIR64:
++                    return SymbolInfo.IsFunctionSymbol(relocation.Target) ? R_WASM_TABLE_INDEX_I64 : R_WASM_MEMORY_ADDR_I64;
+ 
+                 case RelocType.R_WASM_FUNCTION_INDEX_I32:
+                     return R_WASM_FUNCTION_INDEX_I32;
+diff --git a/src/coreclr/tools/aot/ILCompiler.LLVM/Compiler/LLVMCodegenCompilationBuilder.cs b/src/coreclr/tools/aot/ILCompiler.LLVM/Compiler/LLVMCodegenCompilationBuilder.cs
+index ffea9c9c3..8887f17f9 100644
+--- a/src/coreclr/tools/aot/ILCompiler.LLVM/Compiler/LLVMCodegenCompilationBuilder.cs
++++ b/src/coreclr/tools/aot/ILCompiler.LLVM/Compiler/LLVMCodegenCompilationBuilder.cs
+@@ -14,11 +14,12 @@ namespace ILCompiler
+ {
+     public sealed class LLVMCodegenCompilationBuilder : RyuJitCompilationBuilder
+     {
+-        private readonly LLVMCodegenConfigProvider _config = new LLVMCodegenConfigProvider();
++        private readonly LLVMCodegenConfigProvider _config;
+ 
+         public LLVMCodegenCompilationBuilder(CompilerTypeSystemContext context, CompilationModuleGroup group)
+             : base(context, group, new LLVMNodeMangler())
+         {
++            _config = new LLVMCodegenConfigProvider(context.Target.PointerSize);
+         }
+ 
+         public override CompilationBuilder UseBackendOptions(IEnumerable<string> options)
+@@ -44,6 +45,15 @@ protected override RyuJitCompilation CreateCompilation(RyuJitCompilationOptions
+ 
+     internal sealed class LLVMCodegenConfigProvider
+     {
++        internal LLVMCodegenConfigProvider(int pointerSize)
++        {
++            if (pointerSize == 8)
++            {
++                Target = "wasm64-unknown-emscripten";
++                DataLayout = "e-m:e-p:64:64-i64:64-n32:64-S128";
++            }
++        }
++
+         internal void SetOptions(IEnumerable<KeyValuePair<string, string>> options)
+         {
+             foreach ((string name, string value) in options)
