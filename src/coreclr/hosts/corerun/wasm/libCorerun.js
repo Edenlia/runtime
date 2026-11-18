@@ -217,7 +217,9 @@ function libCoreRunFactory() {
             } catch (e) {
                 return false;
             }
-#if MEMORY64
+#if !WASM_EXCEPTIONS
+            throw new Error("The CoreCLR JS EH profile does not support Webcil images; use loose PE assemblies");
+#elif MEMORY64
             throw new Error("Wasm64 corerun currently loads raw IL assemblies. WebCIL modules require a matching loader ABI.");
 #endif
             let wasmModule;
