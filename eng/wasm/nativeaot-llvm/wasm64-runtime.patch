@@ -1,0 +1,244 @@
+diff --git a/eng/native/configurecompiler.cmake b/eng/native/configurecompiler.cmake
+index e54ec4a91..80a2ec3fa 100644
+--- a/eng/native/configurecompiler.cmake
++++ b/eng/native/configurecompiler.cmake
+@@ -358,7 +358,11 @@ elseif (CLR_CMAKE_HOST_ARCH_S390X)
+   add_definitions(-DHOST_S390X -DHOST_64BIT -DBIGENDIAN)
+ elseif (CLR_CMAKE_HOST_ARCH_WASM)
+   set(ARCH_HOST_NAME wasm)
+-  add_definitions(-DHOST_WASM -DHOST_32BIT=1)
++  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
++    add_definitions(-DHOST_WASM -DHOST_WASM64 -DHOST_64BIT=1)
++  else()
++    add_definitions(-DHOST_WASM -DHOST_32BIT=1)
++  endif()
+ elseif (CLR_CMAKE_HOST_ARCH_MIPS64)
+   set(ARCH_HOST_NAME mips64)
+   add_definitions(-DHOST_MIPS64 -DHOST_64BIT=1)
+@@ -520,7 +524,12 @@ elseif (CLR_CMAKE_TARGET_ARCH_WASM)
+     set(ARCH_TARGET_NAME wasm)
+     set(ARCH_SOURCES_DIR wasm)
+     add_compile_definitions($<$<NOT:$<BOOL:$<TARGET_PROPERTY:IGNORE_DEFAULT_TARGET_ARCH>>>:TARGET_WASM>)
+-    add_compile_definitions($<$<NOT:$<BOOL:$<TARGET_PROPERTY:IGNORE_DEFAULT_TARGET_ARCH>>>:TARGET_32BIT>)
++    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
++      add_compile_definitions($<$<NOT:$<BOOL:$<TARGET_PROPERTY:IGNORE_DEFAULT_TARGET_ARCH>>>:TARGET_WASM64>)
++      add_compile_definitions($<$<NOT:$<BOOL:$<TARGET_PROPERTY:IGNORE_DEFAULT_TARGET_ARCH>>>:TARGET_64BIT>)
++    else()
++      add_compile_definitions($<$<NOT:$<BOOL:$<TARGET_PROPERTY:IGNORE_DEFAULT_TARGET_ARCH>>>:TARGET_32BIT>)
++    endif()
+ elseif (CLR_CMAKE_TARGET_ARCH_MIPS64)
+     set(ARCH_TARGET_NAME mips64)
+     set(ARCH_SOURCES_DIR mips64)
+diff --git a/eng/native/configureplatform.cmake b/eng/native/configureplatform.cmake
+index 964c93929..408460eb5 100644
+--- a/eng/native/configureplatform.cmake
++++ b/eng/native/configureplatform.cmake
+@@ -502,11 +502,16 @@ if(NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI)
+ else()
+     if(CLR_CMAKE_RUNTIME_CORECLR)
+         if(CLR_CMAKE_TARGET_BROWSER)
+-            add_link_options(-fwasm-exceptions)
++            if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CLR_CMAKE_WASM_JS_EH)
++                set(wasm_exception_option -fexceptions)
++            else()
++                set(wasm_exception_option -fwasm-exceptions)
++            endif()
++            add_link_options(${wasm_exception_option})
+             add_link_options(-Wno-unused-command-line-argument)
+             add_link_options(-Wl,-error-limit=0)
+ 
+-            add_compile_options(-fwasm-exceptions)
++            add_compile_options(${wasm_exception_option})
+             add_compile_options(-mbulk-memory)
+             add_compile_options(-msimd128)
+         endif()
+diff --git a/src/coreclr/gc/gc.cpp b/src/coreclr/gc/gc.cpp
+index 9da125a1c..578a829ee 100644
+--- a/src/coreclr/gc/gc.cpp
++++ b/src/coreclr/gc/gc.cpp
+@@ -13225,6 +13225,7 @@ void gc_heap::age_free_regions (const char* msg)
+     // kinds during the ephemeral GC and skip the call to age_free_regions during the BGC itself.
+     bool age_all_region_kinds = (settings.condemned_generation == max_generation);
+ 
++#ifdef BACKGROUND_GC
+     if (!age_all_region_kinds)
+     {
+ #ifdef MULTIPLE_HEAPS
+@@ -13234,6 +13235,7 @@ void gc_heap::age_free_regions (const char* msg)
+ #endif //MULTIPLE_HEAPS
+         age_all_region_kinds = (hp->current_bgc_state == bgc_initialized);
+     }
++#endif // BACKGROUND_GC
+ 
+     if (age_all_region_kinds)
+     {
+diff --git a/src/coreclr/nativeaot/Directory.Build.props b/src/coreclr/nativeaot/Directory.Build.props
+index 2d538f22f..4b4bde501 100644
+--- a/src/coreclr/nativeaot/Directory.Build.props
++++ b/src/coreclr/nativeaot/Directory.Build.props
+@@ -81,6 +81,10 @@
+     <PlatformTarget>AnyCPU</PlatformTarget>
+     <DefineConstants>TARGET_32BIT;TARGET_WASM;$(DefineConstants)</DefineConstants>
+   </PropertyGroup>
++  <PropertyGroup Condition="'$(Platform)' == 'wasm64'">
++    <PlatformTarget>AnyCPU</PlatformTarget>
++    <DefineConstants>TARGET_64BIT;TARGET_WASM;TARGET_WASM64;$(DefineConstants)</DefineConstants>
++  </PropertyGroup>
+   <PropertyGroup Condition="'$(Platform)' == 'x64'">
+     <DefineConstants>TARGET_64BIT;TARGET_AMD64;$(DefineConstants)</DefineConstants>
+   </PropertyGroup>
+diff --git a/src/coreclr/nativeaot/Runtime/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+index 2682089a9..fc743724c 100644
+--- a/src/coreclr/nativeaot/Runtime/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+@@ -291,7 +291,7 @@ if(CLR_CMAKE_TARGET_ARCH_AMD64 OR CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGE
+   add_definitions(-DFEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP)
+   add_definitions(-DFEATURE_MANUALLY_MANAGED_CARD_BUNDLES)
+ endif()
+-if(CLR_CMAKE_TARGET_ARCH_ARM OR CLR_CMAKE_TARGET_ARCH_WASM)
++if(CLR_CMAKE_TARGET_ARCH_ARM OR (CLR_CMAKE_TARGET_ARCH_WASM AND CMAKE_SIZEOF_VOID_P EQUAL 4))
+   add_definitions(-DFEATURE_64BIT_ALIGNMENT)
+ endif()
+ 
+diff --git a/src/coreclr/nativeaot/Runtime/Portable/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/Portable/CMakeLists.txt
+index a39481712..814631d76 100644
+--- a/src/coreclr/nativeaot/Runtime/Portable/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/Portable/CMakeLists.txt
+@@ -32,12 +32,14 @@ else()
+     set(ASM_OFFSETS_CPP ${NATIVEAOT_RUNTIME_DIR}/unix/AsmOffsets.cpp)
+ endif()
+ 
++set(ASM_OFFSETS_MANAGED "${CMAKE_CURRENT_BINARY_DIR}/AsmOffsetsPortable.cs")
+ add_custom_command(
+-   # The AsmOffsetsPortable.cs is consumed later by the managed build
+-   TARGET PortableRuntime
+-   COMMAND ${CMAKE_CXX_COMPILER} ${COMPILER_LANGUAGE} ${DEFINITIONS} ${PREPROCESSOR_FLAGS} -I"${ARCH_SOURCES_DIR}" "${ASM_OFFSETS_CSPP}" >"${CMAKE_CURRENT_BINARY_DIR}/AsmOffsetsPortable.cs"
+-   DEPENDS "${NATIVEAOT_RUNTIME_DIR}/AsmOffsets.cpp" "${NATIVEAOT_RUNTIME_DIR}/AsmOffsets.h"
++   OUTPUT "${ASM_OFFSETS_MANAGED}"
++   COMMAND ${CMAKE_CXX_COMPILER} ${COMPILER_LANGUAGE} ${DEFINITIONS} ${PREPROCESSOR_FLAGS} -I"${ARCH_SOURCES_DIR}" "${ASM_OFFSETS_CSPP}" >"${ASM_OFFSETS_MANAGED}"
++   DEPENDS "${ASM_OFFSETS_CSPP}" "${NATIVEAOT_RUNTIME_DIR}/AsmOffsets.h" "${ARCH_SOURCES_DIR}/AsmOffsetsCpu.h"
+ )
++add_custom_target(PortableRuntimeManagedOffsets DEPENDS "${ASM_OFFSETS_MANAGED}")
++add_dependencies(PortableRuntime PortableRuntimeManagedOffsets)
+ 
+ install_static_library(PortableRuntime aotsdk nativeaot)
+ install_static_library(standalonegc-disabled aotsdk nativeaot)
+diff --git a/src/coreclr/nativeaot/Runtime/inc/TargetPtrs.h b/src/coreclr/nativeaot/Runtime/inc/TargetPtrs.h
+index ae76c7ba9..46cdfeaaa 100644
+--- a/src/coreclr/nativeaot/Runtime/inc/TargetPtrs.h
++++ b/src/coreclr/nativeaot/Runtime/inc/TargetPtrs.h
+@@ -11,6 +11,8 @@ typedef uint32_t UIntTarget;
+ typedef uint32_t UIntTarget;
+ #elif defined(TARGET_ARM64)
+ typedef uint64_t UIntTarget;
++#elif defined(TARGET_WASM64)
++typedef uint64_t UIntTarget;
+ #elif defined(TARGET_WASM)
+ typedef uint32_t UIntTarget;
+ #elif defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
+diff --git a/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h b/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h
+index 021fedffa..e4292d3f1 100644
+--- a/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h
++++ b/src/coreclr/nativeaot/Runtime/wasm/AsmOffsetsCpu.h
+@@ -7,6 +7,31 @@
+ //
+ // NOTE: the offsets MUST be in hex notation WITHOUT the 0x prefix
+ 
++#if defined(HOST_WASM64)
++PLAT_ASM_SIZEOF(108, ExInfo)
++PLAT_ASM_OFFSET(0, ExInfo, m_pPrevExInfo)
++PLAT_ASM_OFFSET(8, ExInfo, m_pExContext)
++PLAT_ASM_OFFSET(10, ExInfo, m_exception)
++PLAT_ASM_OFFSET(18, ExInfo, m_kind)
++PLAT_ASM_OFFSET(19, ExInfo, m_passNumber)
++PLAT_ASM_OFFSET(1c, ExInfo, m_idxCurClause)
++PLAT_ASM_OFFSET(20, ExInfo, m_frameIter)
++PLAT_ASM_OFFSET(100, ExInfo, m_notifyDebuggerSP)
++
++PLAT_ASM_SIZEOF(e0, StackFrameIterator)
++PLAT_ASM_OFFSET(10, StackFrameIterator, m_FramePointer)
++PLAT_ASM_OFFSET(18, StackFrameIterator, m_ControlPC)
++PLAT_ASM_OFFSET(20, StackFrameIterator, m_RegDisplay)
++PLAT_ASM_OFFSET(d0, StackFrameIterator, m_OriginalControlPC)
++PLAT_ASM_OFFSET(d8, StackFrameIterator, m_pPreviousTransitionFrame)
++
++PLAT_ASM_SIZEOF(8, PAL_LIMITED_CONTEXT)
++PLAT_ASM_OFFSET(0, PAL_LIMITED_CONTEXT, IP)
++
++PLAT_ASM_SIZEOF(10, REGDISPLAY)
++PLAT_ASM_OFFSET(0, REGDISPLAY, SP)
++
++#else
+ PLAT_ASM_SIZEOF(a4, ExInfo)
+ PLAT_ASM_OFFSET(0, ExInfo, m_pPrevExInfo)
+ PLAT_ASM_OFFSET(4, ExInfo, m_pExContext)
+@@ -29,3 +54,5 @@ PLAT_ASM_OFFSET(0, PAL_LIMITED_CONTEXT, IP)
+ 
+ PLAT_ASM_SIZEOF(0c, REGDISPLAY)
+ PLAT_ASM_OFFSET(0, REGDISPLAY, SP)
++
++#endif
+diff --git a/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp b/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp
+index af450ec26..a5fb0d172 100644
+--- a/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp
++++ b/src/coreclr/nativeaot/Runtime/wasm/StubDispatch.cpp
+@@ -45,15 +45,15 @@ FCIMPL2(PCODE, RhpResolveInterfaceDispatch, Object* pObject, InterfaceDispatchCe
+ }
+ FCIMPLEND
+ 
+-extern "C" void* RhpInitialInterfaceDispatch(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInitialDynamicInterfaceDispatch(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch1(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch2(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch4(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch8(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch16(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch32(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+-extern "C" void* RhpInterfaceDispatch64(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInitialInterfaceDispatch(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInitialDynamicInterfaceDispatch(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch1(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch2(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch4(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch8(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch16(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch32(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
++extern "C" PCODE RhpInterfaceDispatch64(void*, Object*, InterfaceDispatchCell*) __attribute__((alias ("RhpResolveInterfaceDispatch")));
+ 
+ // Stub dispatch routine for dispatch to a vtable slot.
+ FCIMPL2(void*, RhpVTableOffsetDispatch, Object* pObject, InterfaceDispatchCell* pCell)
+diff --git a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+index 39bcf9365..51232c00c 100644
+--- a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
++++ b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+@@ -21,7 +21,7 @@
+     <NotSupportedOnMono Condition="'$(FeatureMono)' == 'true'">.PlatformNotSupported</NotSupportedOnMono>
+     <ILLinkSharedDirectory>$(MSBuildThisFileDirectory)ILLink\</ILLinkSharedDirectory>
+     <IsBigEndian Condition="'$(Platform)' == 's390x'">true</IsBigEndian>
+-    <Is64Bit Condition="'$(Platform)' == 'arm64' or '$(Platform)' == 'x64' or '$(Platform)' == 's390x' or '$(Platform)' == 'loongarch64' or '$(Platform)' == 'ppc64le' or '$(Platform)' == 'riscv64'">true</Is64Bit>
++    <Is64Bit Condition="'$(Platform)' == 'wasm64' or '$(Platform)' == 'arm64' or '$(Platform)' == 'x64' or '$(Platform)' == 's390x' or '$(Platform)' == 'loongarch64' or '$(Platform)' == 'ppc64le' or '$(Platform)' == 'riscv64'">true</Is64Bit>
+     <UseMinimalGlobalizationData Condition="'$(TargetsBrowser)' == 'true' or '$(TargetsWasi)' == 'true'">true</UseMinimalGlobalizationData>
+     <EnableLibraryImportGenerator>true</EnableLibraryImportGenerator>
+     <FeatureCrossProcessMutex Condition="'$(IsMobileLike)' != 'true'">true</FeatureCrossProcessMutex>
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Globalization/CultureData.Icu.cs b/src/libraries/System.Private.CoreLib/src/System/Globalization/CultureData.Icu.cs
+index 4b976bd92..35bbdc9bc 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Globalization/CultureData.Icu.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Globalization/CultureData.Icu.cs
+@@ -214,7 +214,7 @@ private string IcuGetLocaleInfo(LocaleStringData type, string? uiCultureName = n
+             Debug.Assert(!GlobalizationMode.Invariant);
+             Debug.Assert(!GlobalizationMode.UseNls);
+             Debug.Assert(_sWindowsName != null, "[CultureData.IcuGetLocaleInfo] Expected _sWindowsName to be populated already");
+-#if TARGET_BROWSER && !FEATURE_WASM_MANAGED_THREADS
++#if TARGET_BROWSER && !NATIVEAOT && !FEATURE_WASM_MANAGED_THREADS
+             if (type == LocaleStringData.NativeDisplayName)
+             {
+                 return JSGetNativeDisplayName(_sWindowsName, uiCultureName ?? _sWindowsName);
+@@ -337,7 +337,7 @@ private unsafe string IcuGetTimeFormatString(bool shortFormat)
+ 
+         private string IcuGetLanguageDisplayName(string cultureName)
+         {
+-#if TARGET_BROWSER
++#if TARGET_BROWSER && !NATIVEAOT
+             return JSGetNativeDisplayName(CultureInfo.CurrentUICulture.Name, cultureName);
+ #else
+             return IcuGetLocaleInfo(cultureName, LocaleStringData.LocalizedDisplayName, CultureInfo.CurrentUICulture.Name);
