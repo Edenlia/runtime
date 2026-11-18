@@ -4,6 +4,7 @@
 import type { AssetEntryInternal, CharPtrPtr, VoidPtr } from "../types";
 import { _ems_ } from "../ems-ambient";
 import { browserVirtualAppBase, sizeOfPtr } from "../per-module";
+import { pointerToNumber, writePointer } from "./pointer-memory";
 
 const HOST_PROPERTY_RUNTIME_CONTRACT = "HOST_RUNTIME_CONTRACT";
 const HOST_PROPERTY_TRUSTED_PLATFORM_ASSEMBLIES = "TRUSTED_PLATFORM_ASSEMBLIES";
@@ -15,7 +16,7 @@ const RUNTIME_IDENTIFIER = "RUNTIME_IDENTIFIER";
 
 export function initializeCoreCLR(): number {
     const loaderConfig = _ems_.dotnetApi.getConfig();
-    const hostContractPtr = _ems_._BrowserHost_CreateHostContract();
+    const hostContractPtr = _ems_.browserHostNative.createHostContract();
     const runtimeConfigProperties = new Map<string, string>();
     if (loaderConfig.runtimeConfig?.runtimeOptions?.configProperties) {
         for (const [key, value] of Object.entries(loaderConfig.runtimeConfig?.runtimeOptions?.configProperties)) {
@@ -33,12 +34,12 @@ export function initializeCoreCLR(): number {
     runtimeConfigProperties.set(HOST_PROPERTY_APP_PATHS, loaderConfig.virtualWorkingDirectory!);
     runtimeConfigProperties.set(HOST_PROPERTY_ENTRY_ASSEMBLY_NAME, loaderConfig.mainAssemblyName!);
     runtimeConfigProperties.set(APP_CONTEXT_BASE_DIRECTORY, browserVirtualAppBase);
-    runtimeConfigProperties.set(RUNTIME_IDENTIFIER, "browser-wasm");
+    runtimeConfigProperties.set(RUNTIME_IDENTIFIER, sizeOfPtr === 8 ? "browser-wasm64" : "browser-wasm");
     runtimeConfigProperties.set(HOST_PROPERTY_RUNTIME_CONTRACT, `0x${(hostContractPtr as unknown as number).toString(16)}`);
 
     const buffers: VoidPtr[] = [];
-    const appctx_keys = _ems_._malloc(sizeOfPtr * runtimeConfigProperties.size) as any as CharPtrPtr;
-    const appctx_values = _ems_._malloc(sizeOfPtr * runtimeConfigProperties.size) as any as CharPtrPtr;
+    const appctx_keys = _ems_.browserHostNative.malloc(sizeOfPtr * runtimeConfigProperties.size) as any as CharPtrPtr;
+    const appctx_values = _ems_.browserHostNative.malloc(sizeOfPtr * runtimeConfigProperties.size) as any as CharPtrPtr;
     buffers.push(appctx_keys as any);
     buffers.push(appctx_values as any);
 
@@ -46,16 +47,16 @@ export function initializeCoreCLR(): number {
     for (const [key, value] of runtimeConfigProperties.entries()) {
         const keyPtr = _ems_.dotnetBrowserUtilsExports.stringToUTF8Ptr(key);
         const valuePtr = _ems_.dotnetBrowserUtilsExports.stringToUTF8Ptr(value);
-        _ems_.dotnetApi.setHeapU32((appctx_keys as any) + (propertyCount * sizeOfPtr), keyPtr);
-        _ems_.dotnetApi.setHeapU32((appctx_values as any) + (propertyCount * sizeOfPtr), valuePtr);
+        writePointer(pointerToNumber(appctx_keys) + (propertyCount * sizeOfPtr), keyPtr);
+        writePointer(pointerToNumber(appctx_values) + (propertyCount * sizeOfPtr), valuePtr);
         propertyCount++;
         buffers.push(keyPtr as any);
         buffers.push(valuePtr as any);
     }
 
-    const res = _ems_._BrowserHost_InitializeDotnet(propertyCount, appctx_keys, appctx_values);
+    const res = _ems_.browserHostNative.initializeDotnet(propertyCount, appctx_keys, appctx_values);
     for (const buf of buffers) {
-        _ems_._free(buf as any);
+        _ems_.browserHostNative.free(buf as any);
     }
     return res;
 }
@@ -81,11 +82,12 @@ export async function runMain(mainAssemblyName?: string, args?: string[]): Promi
             for (let i = 0; i < args.length; i++) {
                 const ptr = _ems_.dotnetBrowserUtilsExports.stringToUTF8Ptr(args[i]) as any;
                 ptrs.push(ptr);
-                _ems_.HEAPU32[(argsvPtr >>> 2) + i] = ptr;
+                writePointer(pointerToNumber(argsvPtr) + i * sizeOfPtr, ptr);
             }
-            _ems_.EXITSTATUS = _ems_._BrowserHost_ExecuteAssembly(mainAssemblyNamePtr, args.length, argsvPtr);
+            writePointer(pointerToNumber(argsvPtr) + args.length * sizeOfPtr, 0);
+            _ems_.EXITSTATUS = _ems_.browserHostNative.executeAssembly(mainAssemblyNamePtr, args.length, argsvPtr);
             for (const ptr of ptrs) {
-                _ems_._free(ptr);
+                _ems_.browserHostNative.free(ptr);
             }
 
             if (_ems_.EXITSTATUS == -1) {
